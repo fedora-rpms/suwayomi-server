@@ -1,0 +1,275 @@
+diff --git a/build.gradle.kts b/build.gradle.kts
+index 1e3bef8..60fcd42 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -20,12 +20,7 @@ allprojects {
+     version = "1.0"
+ 
+     repositories {
+-        mavenCentral()
+-        google()
+-        maven("https://github.com/Suwayomi/Suwayomi-Server/raw/android-jar-stable/")
+-        maven("https://jitpack.io")
+-        maven("https://jogamp.org/deployment/maven")
+-        maven("https://packages.jetbrains.team/maven/p/ij/intellij-dependencies")
++        maven { url = uri(checkNotNull(System.getenv("SUWAYOMI_MAVEN_REPO"))) }
+     }
+ }
+ 
+diff --git a/buildSrc/build.gradle.kts b/buildSrc/build.gradle.kts
+index c183e89..09c83b1 100644
+--- a/buildSrc/build.gradle.kts
++++ b/buildSrc/build.gradle.kts
+@@ -5,7 +5,7 @@ plugins {
+ }
+ 
+ repositories {
+-    mavenCentral()
++    maven { url = uri(checkNotNull(System.getenv("SUWAYOMI_MAVEN_REPO"))) }
+ }
+ 
+ dependencies {
+diff --git a/buildSrc/settings.gradle.kts b/buildSrc/settings.gradle.kts
+index 62991c1..24bc2fe 100644
+--- a/buildSrc/settings.gradle.kts
++++ b/buildSrc/settings.gradle.kts
+@@ -1,3 +1,9 @@
++pluginManagement {
++    repositories {
++        maven { url = uri(checkNotNull(System.getenv("SUWAYOMI_MAVEN_REPO"))) }
++    }
++}
++
+ rootProject.name = "buildSrc"
+ 
+ dependencyResolutionManagement {
+diff --git a/buildSrc/src/main/kotlin/Constants.kt b/buildSrc/src/main/kotlin/Constants.kt
+index ac1b202..e127f73 100644
+--- a/buildSrc/src/main/kotlin/Constants.kt
++++ b/buildSrc/src/main/kotlin/Constants.kt
+@@ -1,5 +1,3 @@
+-import java.io.BufferedReader
+-
+ /*
+  * Copyright (C) Contributors to the Suwayomi project
+  * 
+@@ -9,29 +7,10 @@ import java.io.BufferedReader
+ 
+ const val MainClass = "suwayomi.tachidesk.MainKt"
+ 
+-// should be bumped with each stable release
+-val getTachideskVersion = { "v2.4.${getCommitCount()}" }
++val getTachideskVersion = { "v" + checkNotNull(System.getenv("SUWAYOMI_VERSION")) }
+ 
+ val webUIRevisionTag = "r3518"
+ 
+ val webviewJbrRelease = "jbr-release-25.0.4b508.27"
+ 
+-private val getCommitCount = {
+-    runCatching {
+-        ProcessBuilder()
+-            .command("git", "rev-list", "HEAD", "--count")
+-            .start()
+-            .let { process ->
+-                process.waitFor()
+-                val output = process.inputStream.use {
+-                    it.bufferedReader().use(BufferedReader::readText)
+-                }
+-                process.destroy()
+-                output.trim()
+-            }
+-    }.getOrDefault("0")
+-}
+-
+-// counts commits on the current checked out branch
+-val getTachideskRevision = { "r${getCommitCount()}" }
+-
++val getTachideskRevision = { "r" + getTachideskVersion().substringAfterLast('.') }
+diff --git a/server/build.gradle.kts b/server/build.gradle.kts
+index 2ac223b..33970dc 100644
+--- a/server/build.gradle.kts
++++ b/server/build.gradle.kts
+@@ -1,4 +1,3 @@
+-import de.undercouch.gradle.tasks.download.Download
+ import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
+ import java.time.Instant
+ 
+@@ -153,9 +152,10 @@ buildConfig {
+     buildConfigField("String", "VERSION", quoteWrap(getTachideskVersion()))
+     buildConfigField("String", "REVISION", quoteWrap(getTachideskRevision()))
+     buildConfigField("String", "BUILD_TYPE", quoteWrap(if (System.getenv("ProductBuildType") == "Stable") "Stable" else "Preview"))
+-    buildConfigField("long", "BUILD_TIME", Instant.now().epochSecond.toString())
++    buildConfigField("long", "BUILD_TIME", System.getenv("SOURCE_DATE_EPOCH") ?: Instant.now().epochSecond.toString())
+ 
+     buildConfigField("String", "WEBUI_TAG", quoteWrap(webUIRevisionTag))
++    buildConfigField("String", "WEBUI_MD5", quoteWrap(checkNotNull(System.getenv("SUWAYOMI_WEBUI_MD5"))))
+ 
+     buildConfigField("String", "GITHUB", quoteWrap("https://github.com/Suwayomi/Suwayomi-Server"))
+     buildConfigField("String", "DISCORD", quoteWrap("https://discord.gg/DDZdqZWaHA"))
+@@ -166,6 +166,8 @@ buildConfig {
+ tasks {
+     shadowJar {
+         isZip64 = true
++        isPreserveFileTimestamps = false
++        isReproducibleFileOrder = true
+         manifest {
+             attributes(
+                 "Main-Class" to MainClass,
+@@ -193,10 +195,12 @@ tasks {
+             // META-INF/services files are still merged by mergeServiceFiles.
+             exclude(dependency("org.graalvm.js:js-community:.*"))
+             exclude(dependency("org.graalvm.js:js:.*"))
++            exclude(dependency("it.sauronsoftware.cron4j:cron4j:.*"))
+         }
+     }
+ 
+     test {
++        exclude("**/CefTest.class") // This test downloads JetBrains Runtime.
+         useJUnitPlatform {
+             if (!project.hasProperty("masstest")) {
+                 exclude("**/masstest/*")
+@@ -218,33 +222,6 @@ tasks {
+ 
+     named<Copy>("processResources") {
+         duplicatesStrategy = DuplicatesStrategy.INCLUDE
+-        mustRunAfter("downloadWebUI")
+-    }
+-
+-    register<Download>("downloadWebUI") {
+-        src("https://github.com/Suwayomi/Suwayomi-WebUI-preview/releases/download/$webUIRevisionTag/Suwayomi-WebUI-$webUIRevisionTag.zip")
+-        dest("src/main/resources/WebUI.zip")
+-
+-        fun shouldOverwrite(): Boolean {
+-            val zipPath = project.projectDir.absolutePath + "/src/main/resources/WebUI.zip"
+-            val zipFile = net.lingala.zip4j.ZipFile(zipPath)
+-
+-            var shouldOverwrite = true
+-            if (zipFile.isValidZipFile) {
+-                val zipRevision =
+-                    zipFile.getInputStream(zipFile.getFileHeader("revision")).bufferedReader().use {
+-                        it.readText().trim()
+-                    }
+-
+-                if (zipRevision == webUIRevisionTag) {
+-                    shouldOverwrite = false
+-                }
+-            }
+-
+-            return shouldOverwrite
+-        }
+-
+-        overwrite(shouldOverwrite())
+     }
+ 
+     register("runElectron") {
+diff --git a/server/server-config/src/main/kotlin/suwayomi/tachidesk/server/ServerConfig.kt b/server/server-config/src/main/kotlin/suwayomi/tachidesk/server/ServerConfig.kt
+index 94e1db0..28eb16b 100644
+--- a/server/server-config/src/main/kotlin/suwayomi/tachidesk/server/ServerConfig.kt
++++ b/server/server-config/src/main/kotlin/suwayomi/tachidesk/server/ServerConfig.kt
+@@ -98,7 +98,7 @@ class ServerConfig(
+         protoNumber = 1,
+         group = SettingGroup.NETWORK,
+         privacySafe = true,
+-        defaultValue = "0.0.0.0",
++        defaultValue = "127.0.0.1",
+         pattern = "^((25[0-5]|(2[0-4]|1\\d|[1-9]|)\\d)\\.?\\b){4}$".toRegex(),
+         excludeFromBackup = true,
+     )
+@@ -172,7 +172,7 @@ class ServerConfig(
+         protoNumber = 10,
+         group = SettingGroup.WEB_UI,
+         privacySafe = true,
+-        defaultValue = true,
++        defaultValue = false,
+         description = "Open client on startup",
+     )
+ 
+@@ -198,7 +198,7 @@ class ServerConfig(
+         protoNumber = 13,
+         group = SettingGroup.WEB_UI,
+         privacySafe = true,
+-        defaultValue = WebUIChannel.STABLE,
++        defaultValue = WebUIChannel.BUNDLED,
+         enumClass = WebUIChannel::class,
+         typeInfo = SettingsRegistry.PartialTypeInfo(imports = listOf("suwayomi.tachidesk.graphql.types.WebUIChannel")),
+     )
+@@ -207,7 +207,7 @@ class ServerConfig(
+         protoNumber = 14,
+         group = SettingGroup.WEB_UI,
+         privacySafe = true,
+-        defaultValue = 23.hours.inWholeHours.toDouble(),
++        defaultValue = 0.0,
+         min = 0.0,
+         max = 23.0,
+         description = "Time in hours",
+@@ -429,7 +429,7 @@ class ServerConfig(
+         protoNumber = 34,
+         group = SettingGroup.MISC,
+         privacySafe = true,
+-        defaultValue = true,
++        defaultValue = false,
+     )
+ 
+     val maxLogFiles: MutableStateFlow<Int> by IntSetting(
+@@ -1041,7 +1041,7 @@ class ServerConfig(
+         protoNumber = 86,
+         group = SettingGroup.WEB_VIEW,
+         privacySafe = true,
+-        defaultValue = !Platform.current.os.isMacOS,
++        defaultValue = false,
+         validator = {
+             if (Platform.current.os.isMacOS) {
+                 return@BooleanSetting "KCEF is not supported on MacOS"
+diff --git a/server/src/main/kotlin/suwayomi/tachidesk/server/util/WebInterfaceManager.kt b/server/src/main/kotlin/suwayomi/tachidesk/server/util/WebInterfaceManager.kt
+index 2f0bd28..ec29dd4 100644
+--- a/server/src/main/kotlin/suwayomi/tachidesk/server/util/WebInterfaceManager.kt
++++ b/server/src/main/kotlin/suwayomi/tachidesk/server/util/WebInterfaceManager.kt
+@@ -375,7 +375,7 @@ object WebInterfaceManager {
+             return
+         }
+ 
+-        log.warn { "no webUI files found, starting download..." }
++        log.info { "Initializing WebUI files for ${serverConfig.webUIChannel.value}" }
+         try {
+             doInitialSetup(flavor)
+             serveWebUI()
+@@ -398,6 +398,11 @@ object WebInterfaceManager {
+         val log =
+             KotlinLogging.logger("${logger.name} doInitialSetup(flavor= ${flavor.uiName})")
+ 
++        if (serverConfig.webUIChannel.value == WebUIChannel.BUNDLED) {
++            setupBundledWebUI()
++            return
++        }
++
+         val isLocalWebUIValid = !isInvalid && isLocalWebUIValid(flavor, applicationDirs.webUIRoot)
+ 
+         /**
+@@ -530,7 +535,12 @@ object WebInterfaceManager {
+ 
+         val currentVersion = getLocalVersion(path)
+         val localMD5Sum = getLocalMD5Sum(path)
+-        val currentVersionMD5Sum = fetchMD5SumFor(flavor, currentVersion)
++        val currentVersionMD5Sum =
++            if (serverConfig.webUIChannel.value == WebUIChannel.BUNDLED) {
++                BuildConfig.WEBUI_MD5
++            } else {
++                fetchMD5SumFor(flavor, currentVersion)
++            }
+         val validationSucceeded = currentVersionMD5Sum == localMD5Sum
+ 
+         log.info {
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index 73d533e..76dccc7 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -1,3 +1,9 @@
++pluginManagement {
++    repositories {
++        maven { url = uri(checkNotNull(System.getenv("SUWAYOMI_MAVEN_REPO"))) }
++    }
++}
++
+ rootProject.name = System.getenv("ProductName") ?: "Suwayomi-Server"
+ 
+ include("server")

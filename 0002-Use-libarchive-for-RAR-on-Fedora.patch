@@ -1,0 +1,312 @@
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 35a83a2..99bfd73 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -120,7 +120,7 @@ appdirs = "ca.gosyer:kotlin-multiplatform-appdirs:2.0.0"
+ cache4k = "io.github.reactivecircus.cache4k:cache4k:0.14.0"
+ zip4j = "net.lingala.zip4j:zip4j:2.11.6"
+ commonscompress = "org.apache.commons:commons-compress:1.28.0"
+-junrar = "com.github.junrar:junrar:8.1.1"
++jna = "net.java.dev.jna:jna-jpms:5.13.0"
+ 
+ # AES/CBC/PKCS7Padding Cypher provider
+ bouncycastle = "org.bouncycastle:bcprov-jdk18on:1.85.2"
+diff --git a/server/build.gradle.kts b/server/build.gradle.kts
+index 33970dc..8a6e0d1 100644
+--- a/server/build.gradle.kts
++++ b/server/build.gradle.kts
+@@ -81,7 +81,7 @@ dependencies {
+     implementation(libs.cache4k)
+     implementation(libs.zip4j)
+     implementation(libs.commonscompress)
+-    implementation(libs.junrar)
++    implementation(libs.jna)
+ 
+     // AES/CBC/PKCS7Padding Cypher provider for zh.copymanga
+     implementation(libs.bouncycastle)
+@@ -116,10 +116,6 @@ jte {
+ }
+ 
+ application {
+-    applicationDefaultJvmArgs =
+-        listOf(
+-            "-Djunrar.extractor.thread-keep-alive-seconds=30",
+-        )
+     mainClass.set(MainClass)
+ }
+ 
+diff --git a/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/LocalSource.kt b/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/LocalSource.kt
+index fc2a4fc..91f4049 100644
+--- a/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/LocalSource.kt
++++ b/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/LocalSource.kt
+@@ -55,7 +55,6 @@ import java.io.FileInputStream
+ import java.io.InputStream
+ import java.nio.charset.StandardCharsets
+ import kotlin.time.Duration.Companion.days
+-import com.github.junrar.Archive as JunrarArchive
+ 
+ class LocalSource(
+     private val fileSystem: LocalSourceFileSystem,
+@@ -265,11 +264,10 @@ class LocalSource(
+                 }
+ 
+                 is Format.Rar -> {
+-                    JunrarArchive(chapter).use { rar ->
+-                        rar.fileHeaders.firstOrNull { it.fileName == COMIC_INFO_FILE }?.let { comicInfoFile ->
+-                            rar.getInputStream(comicInfoFile).buffered().use { stream ->
+-                                return copyComicInfoFile(stream, folderPath)
+-                            }
++                    val rar = RarArchive(chapter)
++                    rar.entries().firstOrNull { it.name == COMIC_INFO_FILE }?.let { comicInfoFile ->
++                        rar.openStream(comicInfoFile).buffered().use { stream ->
++                            return copyComicInfoFile(stream, folderPath)
+                         }
+                     }
+                 }
+@@ -426,13 +424,14 @@ class LocalSource(
+                 }
+ 
+                 is Format.Rar -> {
+-                    JunrarArchive(format.file).use { archive ->
+-                        val entry =
+-                            archive.fileHeaders
+-                                .sortedWith { f1, f2 -> f1.fileName.compareToCaseInsensitiveNaturalOrder(f2.fileName) }
+-                                .find { !it.isDirectory && ImageUtil.isImage(it.fileName) { archive.getInputStream(it) } }
++                    val archive = RarArchive(format.file)
++                    val entry =
++                        archive.entries()
++                            .sortedWith { f1, f2 -> f1.name.compareToCaseInsensitiveNaturalOrder(f2.name) }
++                            .find { ImageUtil.isImage(it.name) { archive.openStream(it) } }
+ 
+-                        entry?.let { coverManager.update(manga, archive.getInputStream(it)) }
++                    entry?.let {
++                        archive.openStream(it).use { stream -> coverManager.update(manga, stream) }
+                     }
+                 }
+ 
+diff --git a/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/RarArchive.kt b/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/RarArchive.kt
+new file mode 100644
+index 0000000..2061193
+--- /dev/null
++++ b/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/RarArchive.kt
+@@ -0,0 +1,153 @@
++package eu.kanade.tachiyomi.source.local
++
++import com.sun.jna.Library
++import com.sun.jna.Memory
++import com.sun.jna.Native
++import com.sun.jna.NativeLong
++import com.sun.jna.Pointer
++import com.sun.jna.ptr.PointerByReference
++import java.io.Closeable
++import java.io.File
++import java.io.IOException
++import java.io.InputStream
++import java.util.Objects
++
++internal class RarArchive(
++    private val file: File,
++) {
++    data class Entry(
++        val index: Int,
++        val name: String,
++    )
++
++    fun entries(): List<Entry> =
++        open().use { archive ->
++            buildList {
++                var index = 0
++                while (true) {
++                    val header = archive.nextHeader() ?: break
++                    if (lib.archive_entry_filetype(header) == REGULAR_FILE) {
++                        add(Entry(index, nameOf(header)))
++                    }
++                    index++
++                }
++            }
++        }
++
++    fun openStream(entry: Entry): InputStream {
++        val archive = open()
++        try {
++            repeat(entry.index) {
++                archive.nextHeader() ?: throw IOException("RAR entry is missing: ${entry.name}")
++            }
++            val header = archive.nextHeader()
++            if (header == null || lib.archive_entry_filetype(header) != REGULAR_FILE || nameOf(header) != entry.name) {
++                throw IOException("RAR entry is missing: ${entry.name}")
++            }
++            return EntryStream(archive)
++        } catch (error: Throwable) {
++            archive.close()
++            throw error
++        }
++    }
++
++    private fun open(): Reader {
++        val handle = lib.archive_read_new() ?: throw IOException("Cannot allocate a RAR reader")
++        val reader = Reader(handle)
++        try {
++            reader.check(lib.archive_read_support_format_rar(handle))
++            reader.check(lib.archive_read_support_format_rar5(handle))
++            reader.check(lib.archive_read_open_filename(handle, file.absolutePath, NativeLong(64L * 1024)))
++            return reader
++        } catch (error: Throwable) {
++            reader.close()
++            throw error
++        }
++    }
++
++    private fun nameOf(header: Pointer): String =
++        lib.archive_entry_pathname_utf8(header)?.getString(0, "UTF-8")
++            ?: lib.archive_entry_pathname(header)?.getString(0)
++            ?: throw IOException("RAR entry is missing its filename")
++
++    private class Reader(
++        val handle: Pointer,
++    ) : Closeable {
++        private val header = PointerByReference()
++
++        fun check(status: Int) {
++            if (status < 0) {
++                throw IOException(lib.archive_error_string(handle) ?: "libarchive could not read the RAR file")
++            }
++        }
++
++        fun nextHeader(): Pointer? {
++            val status = lib.archive_read_next_header(handle, header)
++            if (status == ARCHIVE_EOF) return null
++            // A warning can leave the original pathname available when conversion fails.
++            if (status != ARCHIVE_WARN) check(status)
++            return header.value ?: throw IOException("RAR entry has no header")
++        }
++
++        override fun close() {
++            lib.archive_read_free(handle)
++        }
++    }
++
++    private class EntryStream(
++        private val archive: Reader,
++    ) : InputStream() {
++        private val buffer = Memory(64L * 1024)
++        private var closed = false
++
++        private fun readIntoBuffer(length: Int): Int {
++            if (closed) throw IOException("RAR entry stream is closed")
++            val count = lib.archive_read_data(archive.handle, buffer, NativeLong(length.toLong())).toInt()
++            archive.check(count)
++            return count
++        }
++
++        override fun read(): Int =
++            if (readIntoBuffer(1) == 0) -1 else buffer.getByte(0).toInt() and 0xff
++
++        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
++            Objects.checkFromIndexSize(offset, length, bytes.size)
++            if (length == 0) return 0
++            val count = readIntoBuffer(minOf(length, buffer.size().toInt()))
++            if (count == 0) return -1
++            buffer.read(0, bytes, offset, count)
++            return count
++        }
++
++        override fun close() {
++            if (closed) return
++            closed = true
++            try {
++                buffer.close()
++            } finally {
++                archive.close()
++            }
++        }
++    }
++
++    companion object {
++        private val lib = Native.load("archive", Libarchive::class.java)
++        private const val ARCHIVE_EOF = 1
++        private const val ARCHIVE_WARN = -20
++        private const val REGULAR_FILE = 0x8000
++    }
++}
++
++internal interface Libarchive : Library {
++    fun archive_read_new(): Pointer?
++    fun archive_read_support_format_rar(archive: Pointer): Int
++    fun archive_read_support_format_rar5(archive: Pointer): Int
++    fun archive_read_open_filename(archive: Pointer, filename: String, blockSize: NativeLong): Int
++    fun archive_read_next_header(archive: Pointer, header: PointerByReference): Int
++    fun archive_read_data(archive: Pointer, buffer: Pointer, length: NativeLong): NativeLong
++    fun archive_read_free(archive: Pointer): Int
++    fun archive_error_string(archive: Pointer): String?
++    fun archive_entry_filetype(entry: Pointer): Int
++    fun archive_entry_pathname_utf8(entry: Pointer): Pointer?
++    fun archive_entry_pathname(entry: Pointer): Pointer?
++}
+diff --git a/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/loader/RarPageLoader.kt b/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/loader/RarPageLoader.kt
+index bdde0d9..6f42055 100644
+--- a/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/loader/RarPageLoader.kt
++++ b/server/src/main/kotlin/eu/kanade/tachiyomi/source/local/loader/RarPageLoader.kt
+@@ -1,13 +1,9 @@
+ package eu.kanade.tachiyomi.source.local.loader
+ 
+-import com.github.junrar.Archive
+-import com.github.junrar.rarfile.FileHeader
++import eu.kanade.tachiyomi.source.local.RarArchive
+ import eu.kanade.tachiyomi.util.lang.compareToCaseInsensitiveNaturalOrder
+ import suwayomi.tachidesk.manga.impl.util.storage.ImageUtil
+ import java.io.File
+-import java.io.InputStream
+-import java.io.PipedInputStream
+-import java.io.PipedOutputStream
+ 
+ /**
+  * Loader used to load a chapter from a .rar or .cbr file.
+@@ -15,40 +11,18 @@ import java.io.PipedOutputStream
+ class RarPageLoader(
+     file: File,
+ ) : PageLoader {
+-    private val rar = Archive(file)
++    private val rar = RarArchive(file)
+ 
+     override suspend fun getPages(): List<ReaderPage> =
+-        rar.fileHeaders
++        rar.entries()
+             .asSequence()
+-            .filter { !it.isDirectory && ImageUtil.isImage(it.fileName) { rar.getInputStream(it) } }
+-            .sortedWith { f1, f2 -> f1.fileName.compareToCaseInsensitiveNaturalOrder(f2.fileName) }
+-            .mapIndexed { i, header ->
++            .filter { ImageUtil.isImage(it.name) { rar.openStream(it) } }
++            .sortedWith { f1, f2 -> f1.name.compareToCaseInsensitiveNaturalOrder(f2.name) }
++            .mapIndexed { i, entry ->
+                 ReaderPage(i).apply {
+-                    stream = { getStream(rar, header) }
++                    stream = { rar.openStream(entry) }
+                 }
+             }.toList()
+ 
+-    override fun recycle() {
+-        rar.close()
+-    }
+-
+-    /**
+-     * Returns an input stream for the given [header].
+-     */
+-    private fun getStream(
+-        rar: Archive,
+-        header: FileHeader,
+-    ): InputStream {
+-        val pipeIn = PipedInputStream()
+-        val pipeOut = PipedOutputStream(pipeIn)
+-        synchronized(this) {
+-            try {
+-                pipeOut.use {
+-                    rar.extractFile(header, it)
+-                }
+-            } catch (_: Exception) {
+-            }
+-        }
+-        return pipeIn
+-    }
++    override fun recycle() = Unit
+ }

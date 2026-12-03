@@ -1,0 +1,20 @@
+[Unit]
+Description=Suwayomi manga server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=suwayomi-server
+Group=suwayomi-server
+StateDirectory=suwayomi
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/suwayomi
+ExecStart=/usr/bin/suwayomi-server -Djava.awt.headless=true -Dsuwayomi.tachidesk.config.server.rootDir=/var/lib/suwayomi
+Restart=on-failure
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

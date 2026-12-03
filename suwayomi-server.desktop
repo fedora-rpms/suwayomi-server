@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Suwayomi Server
+GenericName=Manga Reader
+GenericName[ru]=Чтение манги
+Comment=Open the Suwayomi web interface
+Comment[ru]=Открыть веб-интерфейс Suwayomi
+Exec=suwayomi-server --open-webui
+TryExec=xdg-open
+Icon=suwayomi-server
+Terminal=false
+StartupNotify=false
+Categories=Network;
